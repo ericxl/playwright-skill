@@ -1,0 +1,172 @@
+#!/usr/bin/env node
+
+const fs = require('fs');
+const path = require('path');
+const { execSync, spawn } = require('child_process');
+const http = require('http');
+
+const DEFAULT_PORT = 9222;
+
+// Parse arguments
+const args = process.argv.slice(2);
+const useProfile = args.includes('--profile');
+const portArg = args.find(a => a.startsWith('--port='));
+const port = portArg ? parseInt(portArg.split('=')[1]) : DEFAULT_PORT;
+
+// Get Chrome executable path
+function getChromePath() {
+  if (process.platform === 'darwin') {
+    return '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  } else if (process.platform === 'win32') {
+    const paths = [
+      process.env['PROGRAMFILES(X86)'] + '\\Google\\Chrome\\Application\\chrome.exe',
+      process.env['PROGRAMFILES'] + '\\Google\\Chrome\\Application\\chrome.exe',
+      process.env['LOCALAPPDATA'] + '\\Google\\Chrome\\Application\\chrome.exe',
+    ];
+    for (const p of paths) {
+      if (fs.existsSync(p)) return p;
+    }
+    return 'chrome';
+  } else {
+    const paths = ['/usr/bin/google-chrome', '/usr/bin/chromium-browser', '/usr/bin/chromium'];
+    for (const p of paths) {
+      if (fs.existsSync(p)) return p;
+    }
+    return 'google-chrome';
+  }
+}
+
+// Check if CDP is available on port
+function checkCDPAvailable(cdpPort) {
+  return new Promise((resolve) => {
+    const req = http.get(`http://localhost:${cdpPort}/json/version`, (res) => {
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.setTimeout(1000, () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+// Get user's default Chrome profile directory
+function getDefaultChromeProfile() {
+  if (process.platform === 'darwin') {
+    return path.join(process.env.HOME, 'Library', 'Application Support', 'Google', 'Chrome');
+  } else if (process.platform === 'win32') {
+    return path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'User Data');
+  } else {
+    return path.join(process.env.HOME, '.config', 'google-chrome');
+  }
+}
+
+// Get debug profile directory
+function getDebugProfile(cdpPort) {
+  const suffix = cdpPort === DEFAULT_PORT ? '' : `-${cdpPort}`;
+  if (process.platform === 'darwin') {
+    return path.join(process.env.HOME, 'Library', 'Application Support', 'Google', `Chrome-Debug${suffix}`);
+  } else if (process.platform === 'win32') {
+    return path.join(process.env.LOCALAPPDATA, 'Google', `Chrome-Debug${suffix}`);
+  } else {
+    return path.join(process.env.HOME, '.config', `google-chrome-debug${suffix}`);
+  }
+}
+
+// Copy essential profile data (cookies, logins) from default to debug profile
+function syncProfileData(debugProfile) {
+  const sourceProfile = getDefaultChromeProfile();
+  const sourceDefault = path.join(sourceProfile, 'Default');
+  const debugDefault = path.join(debugProfile, 'Default');
+
+  // Create debug profile directory
+  if (!fs.existsSync(debugDefault)) {
+    fs.mkdirSync(debugDefault, { recursive: true });
+  }
+
+  // Files to copy for cookies and login state
+  const filesToSync = [
+    'Cookies',
+    'Login Data',
+    'Web Data',
+  ];
+
+  console.log('Syncing cookies and login data...');
+
+  // Copy Local State from profile root
+  const localStateSrc = path.join(sourceProfile, 'Local State');
+  const localStateDst = path.join(debugProfile, 'Local State');
+  if (fs.existsSync(localStateSrc)) {
+    try {
+      fs.copyFileSync(localStateSrc, localStateDst);
+    } catch (e) {
+      // File may be locked
+    }
+  }
+
+  // Copy Default profile files
+  for (const file of filesToSync) {
+    const src = path.join(sourceDefault, file);
+    const dst = path.join(debugDefault, file);
+    if (fs.existsSync(src)) {
+      try {
+        fs.copyFileSync(src, dst);
+      } catch (e) {
+        // File may be locked
+      }
+    }
+  }
+}
+
+async function main() {
+  // Check if already running on this port
+  if (await checkCDPAvailable(port)) {
+    console.log(`Chrome already running with CDP on port ${port}`);
+    console.log(`CDP_PORT=${port}`);
+    process.exit(0);
+  }
+
+  const chromePath = getChromePath();
+  const profileDir = getDebugProfile(port);
+
+  // Create profile dir if needed
+  if (!fs.existsSync(profileDir)) {
+    fs.mkdirSync(profileDir, { recursive: true });
+  }
+
+  // If --profile, sync cookies/logins from default Chrome profile
+  if (useProfile) {
+    syncProfileData(profileDir);
+  }
+
+  console.log(`Launching Chrome on port ${port}...`);
+  console.log(`Profile: ${profileDir}${useProfile ? ' (with synced cookies)' : ''}`);
+
+  const chromeProcess = spawn(chromePath, [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profileDir}`,
+  ], {
+    detached: true,
+    stdio: 'ignore',
+  });
+
+  chromeProcess.unref();
+
+  // Wait for CDP
+  for (let i = 0; i < 30; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    if (await checkCDPAvailable(port)) {
+      console.log('Chrome is ready!');
+      console.log(`CDP_PORT=${port}`);
+      process.exit(0);
+    }
+  }
+
+  console.error('Chrome failed to start within 15 seconds');
+  process.exit(1);
+}
+
+main().catch(err => {
+  console.error(err);
+  process.exit(1);
+});

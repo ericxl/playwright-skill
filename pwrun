@@ -1,0 +1,152 @@
+#!/usr/bin/env node
+
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const { createRequire } = require('module');
+const { execSync } = require('child_process');
+const http = require('http');
+
+const SKILL_DIR = __dirname;
+const DEFAULT_PORT = 9222;
+
+// Parse arguments
+const args = process.argv.slice(2);
+const portArg = args.find(a => a.startsWith('--port='));
+const port = portArg ? parseInt(portArg.split('=')[1]) : DEFAULT_PORT;
+const scriptArg = args.find(a => !a.startsWith('--'));
+
+// Read from stdin if available
+function readStdin() {
+  return new Promise((resolve) => {
+    if (process.stdin.isTTY) {
+      resolve(null);
+      return;
+    }
+    let data = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', chunk => data += chunk);
+    process.stdin.on('end', () => resolve(data || null));
+    process.stdin.on('error', () => resolve(null));
+  });
+}
+
+function ensurePlaywrightInstalled() {
+  const playwrightPath = path.join(SKILL_DIR, 'node_modules', 'playwright');
+  if (!fs.existsSync(playwrightPath)) {
+    console.log('Installing playwright...');
+    execSync('pnpm install', { cwd: SKILL_DIR, stdio: 'inherit' });
+  }
+}
+
+// Check if CDP is available on port
+function checkCDPAvailable(cdpPort) {
+  return new Promise((resolve) => {
+    const req = http.get(`http://localhost:${cdpPort}/json/version`, (res) => {
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.setTimeout(1000, () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+async function main() {
+  const stdinCode = await readStdin();
+
+  if (!scriptArg && !stdinCode) {
+    console.error('Usage: node pwrun [--port=PORT] <script.js | "inline code">');
+    console.error('       cat script.js | node pwrun [--port=PORT]');
+    console.error('       node pwrun [--port=PORT] <<\'EOF\'');
+    console.error('       ... your code ...');
+    console.error('       EOF');
+    console.error('');
+    console.error('Options:');
+    console.error('  --port=PORT  CDP port to connect to (default: 9222)');
+    console.error('');
+    console.error('Requires Chrome to be running with CDP. Use pwlaunch first.');
+    process.exit(1);
+  }
+
+  ensurePlaywrightInstalled();
+
+  // Check CDP is available
+  if (!await checkCDPAvailable(port)) {
+    console.error(`Error: No Chrome found on port ${port}`);
+    console.error('Run pwlaunch first to start Chrome with CDP.');
+    process.exit(1);
+  }
+
+  // Connect via CDP
+  const skillRequire = createRequire(path.join(SKILL_DIR, 'package.json'));
+  const { chromium } = skillRequire('playwright');
+
+  console.log(`Connecting to Chrome on port ${port}...`);
+  const browser = await chromium.connectOverCDP(`http://localhost:${port}`);
+  const context = browser.contexts()[0];
+  const page = context.pages()[0] || await context.newPage();
+  console.log(`Connected! ${context.pages().length} tab(s)`);
+
+  // Load script (priority: stdin > file > inline arg)
+  let code;
+  if (stdinCode) {
+    code = stdinCode;
+  } else if (fs.existsSync(scriptArg)) {
+    code = fs.readFileSync(scriptArg, 'utf-8');
+  } else {
+    code = scriptArg;
+  }
+
+  // Set NODE_PATH
+  process.env.NODE_PATH = path.join(SKILL_DIR, 'node_modules');
+  require('module').Module._initPaths();
+
+  // Create context with globals
+  const contextGlobals = {
+    require: skillRequire,
+    module: { exports: {} },
+    exports: {},
+    console,
+    process,
+    Buffer,
+    setTimeout,
+    setInterval,
+    clearTimeout,
+    clearInterval,
+    setImmediate,
+    clearImmediate,
+    __dirname: SKILL_DIR,
+    __filename: path.join(SKILL_DIR, 'user-script.js'),
+    global: globalThis,
+    globalThis,
+    CDP_PORT: port,
+    browser,
+    context,
+    page,
+  };
+
+  const vmContext = vm.createContext(contextGlobals);
+
+  const wrappedCode = `
+(async () => {
+${code}
+})();
+`;
+
+  try {
+    const script = new vm.Script(wrappedCode, { filename: 'user-script.js' });
+    await script.runInContext(vmContext);
+    console.log('Done!');
+    process.exit(0);
+  } catch (err) {
+    console.error(err);
+    process.exit(1);
+  }
+}
+
+main().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
